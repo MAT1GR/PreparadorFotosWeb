@@ -2,261 +2,281 @@ import os
 import time
 import shutil
 import subprocess
+import json
 from PIL import Image, ImageEnhance
 from rembg import remove, new_session
 import pillow_heif
+import google.generativeai as genai
 
 # Registrar soporte para HEIC
 pillow_heif.register_heif_opener()
 
-# --- CONFIGURACIÓN GENERAL ---
+# ==========================================
+#      CONFIGURACIÓN
+# ==========================================
+
+API_KEY_GEMINI = "AIzaSyDQ9XOqDhFqjyxlDi21M9YH3SIZISeSc34"
+NOMBRE_MODELO = "gemini-2.5-pro"
+NOMBRE_MARCA = "Denim Rosario"
+# Tono ajustado para producto nuevo
+TONO_COMUNICACION = "profesional, moderno y directo. Enfocado en calidad y tendencia."
+
 CARPETA_ENTRADA = 'entrada'
 CARPETA_SALIDA = 'salida'
-PESO_MAXIMO_KB = 300
 
-# --- CONFIGURACIÓN IMAGEN ---
+# --- CONFIGURACIÓN FOTOS (Smart Zoom) ---
 ANCHO_FINAL = 800
 ALTO_FINAL = 1066
-OCUPACION_PRODUCTO = 0.95
-FONDO_BLANCO = True
+RATIO_OBJETIVO = ANCHO_FINAL / ALTO_FINAL 
+
+# Zoom automático (Corta cabeza/cuello)
+FACTOR_CORTAR_ARRIBA = 0.20 
+MARGEN_SUPERIOR = 0.0 
+MARGEN_INFERIOR = 0.0 
 
 # --- CONFIGURACIÓN VIDEO ---
-BITRATE_VIDEO = "750k"
-ANCHO_VIDEO_MAX = 720
-# ---------------------------
+BITRATE_VIDEO = "1M"       
+ANCHO_VIDEO_MAX = 720      
+FPS_VIDEO = 30
 
-# Inicializar sesión de rembg una sola vez para velocidad
+# ==========================================
+#      INICIALIZACIÓN
+# ==========================================
+
 session_rembg = new_session()
+model = None
 
-def limpiar_consola():
-    os.system('cls' if os.name == 'nt' else 'clear')
+if API_KEY_GEMINI:
+    try:
+        genai.configure(api_key=API_KEY_GEMINI)
+        model = genai.GenerativeModel(NOMBRE_MODELO, generation_config={"response_mime_type": "application/json"})
+        print(f"✅ IA Conectada: {NOMBRE_MODELO}")
+    except Exception as e:
+        print(f"⚠️ Error Gemini: {e}")
+
+# ==========================================
+#      FUNCIONES AUXILIARES
+# ==========================================
 
 def verificar_ffmpeg():
     return shutil.which("ffmpeg") is not None
 
-# --- REVELADO NATURAL ---
-def aplicar_revelado_natural(img_pil):
-    """Aplica mejoras sutiles de luz y color automáticamente."""
+def aplicar_revelado_simple(img_pil):
     try:
-        if img_pil.mode == 'RGBA':
-            r, g, b, a = img_pil.split()
-            img_rgb = Image.merge('RGB', (r, g, b))
-            has_alpha = True
-        else:
-            img_rgb = img_pil.convert('RGB')
-            has_alpha = False
-            a = None
-
-        enhancer_b = ImageEnhance.Brightness(img_rgb)
-        img_rgb = enhancer_b.enhance(1.03)
-        enhancer_c = ImageEnhance.Contrast(img_rgb)
-        img_rgb = enhancer_c.enhance(1.05)
-        enhancer_col = ImageEnhance.Color(img_rgb)
-        img_rgb = enhancer_col.enhance(1.05)
-        enhancer_s = ImageEnhance.Sharpness(img_rgb)
-        img_rgb = enhancer_s.enhance(1.15)
-
-        if has_alpha:
-            r_new, g_new, b_new = img_rgb.split()
-            img_final = Image.merge('RGBA', (r_new, g_new, b_new, a))
-        else:
-            img_final = img_rgb.convert('RGBA')
-        return img_final
-    except Exception:
+        if img_pil.mode != 'RGB': img_pil = img_pil.convert('RGB')
+        img = ImageEnhance.Brightness(img_pil).enhance(1.05)
+        img = ImageEnhance.Contrast(img).enhance(1.05)
+        img = ImageEnhance.Color(img).enhance(1.10)
+        img = ImageEnhance.Sharpness(img).enhance(1.20)
+        return img
+    except:
         return img_pil
 
-# --------------------------------------------------
+# ==========================================
+#      FUNCIONES DE PROCESAMIENTO
+# ==========================================
 
-def procesar_video(ruta_entrada, ruta_salida_base):
+def procesar_video(ruta_in, ruta_out_base):
     try:
-        salida_video = ruta_salida_base + ".webm"
-        salida_poster = ruta_salida_base + ".webp"
-
-        cmd_video = [
-            'ffmpeg', '-i', ruta_entrada,
-            '-c:v', 'libvpx-vp9', '-b:v', BITRATE_VIDEO, '-an',
+        salida_video = ruta_out_base + ".mp4"
+        cmd = [
+            'ffmpeg', '-i', ruta_in,
             '-vf', f"scale='min({ANCHO_VIDEO_MAX},iw)':-2",
-            '-y', '-loglevel', 'error', salida_video
+            '-c:v', 'libx264', '-preset', 'slow', '-crf', '23',
+            '-c:a', 'aac', '-b:a', '128k',
+            '-movflags', '+faststart',
+            '-y', '-loglevel', 'error', 
+            salida_video
         ]
-        cmd_poster = [
-            'ffmpeg', '-i', ruta_entrada, '-vframes', '1',
-            '-vf', f"scale='min({ANCHO_VIDEO_MAX},iw)':-2",
-            '-y', '-loglevel', 'error', salida_poster
-        ]
-        subprocess.run(cmd_video, check=True)
-        subprocess.run(cmd_poster, check=True)
-        peso_mb = os.path.getsize(salida_video) / (1024 * 1024)
-        return peso_mb, salida_video, salida_poster
-    except Exception:
-        return None, None, None
+        subprocess.run(cmd, check=True)
+        return os.path.getsize(salida_video) / (1024 * 1024)
+    except Exception as e:
+        print(f"   ❌ Error Video: {e}")
+        return None
 
-def procesar_imagen(ruta_entrada, ruta_salida, borrar_fondo, es_jean):
+def smart_zoom_crop(ruta_in, ruta_out):
     try:
-        with Image.open(ruta_entrada) as img:
-            if img.mode != 'RGBA':
-                img = img.convert('RGBA')
+        with Image.open(ruta_in) as img_original:
+            img = aplicar_revelado_simple(img_original)
+            ancho_orig, alto_orig = img.size
 
-            # 1. APLICAR REVELADO (SIEMPRE)
-            img = aplicar_revelado_natural(img)
+            mask = remove(img, session=session_rembg, only_mask=True)
+            bbox = mask.getbbox()
+            if not bbox: bbox = (0, 0, ancho_orig, alto_orig)
 
-            # 2. LOGICA DE SELECCIÓN Y RECORTE
-            img_para_redimensionar = None
+            left, top, right, bottom = bbox
 
-            if borrar_fondo:
-                # CASO A: Borrar fondo -> La IA recorta y devuelve la persona transparente
-                img_para_redimensionar = remove(img, session=session_rembg)
-                
-                # Recortamos el aire transparente sobrante
-                bbox = img_para_redimensionar.getbbox()
-                if bbox:
-                    img_para_redimensionar = img_para_redimensionar.crop(bbox)
+            # Corte Superior
+            altura_total = bottom - top
+            nuevo_top = top + (altura_total * FACTOR_CORTAR_ARRIBA)
+            
+            # Recalcular centro
+            altura_sujeto = bottom - nuevo_top
+            ancho_sujeto = right - left
+            centro_x = left + (ancho_sujeto / 2)
+            centro_y = nuevo_top + (altura_sujeto / 2)
 
-            else:
-                # CASO B: MANTENER FONDO -> Usamos la IA solo para encontrar coordenadas
-                # Obtenemos solo la máscara (silueta blanca sobre fondo negro)
-                mask = remove(img, session=session_rembg, only_mask=True)
-                
-                # Obtenemos la caja (bbox) de la silueta
-                bbox = mask.getbbox()
-                
-                if bbox:
-                    # CORRECCIÓN: Recortamos la imagen ORIGINAL (img) usando la caja de la máscara
-                    img_para_redimensionar = img.crop(bbox)
-                else:
-                    # Si falla la detección, usamos la imagen completa
-                    img_para_redimensionar = img
+            # Zoom
+            alto_recorte = altura_sujeto * (1 + MARGEN_SUPERIOR + MARGEN_INFERIOR)
+            ancho_recorte = alto_recorte * RATIO_OBJETIVO
 
-            # --- A PARTIR DE AQUI ES IGUAL PARA AMBOS CASOS ---
-            # Tenemos 'img_para_redimensionar' que es el sujeto (con o sin fondo) recortado al ras.
+            if ancho_recorte < ancho_sujeto:
+                ancho_recorte = ancho_sujeto
+                alto_recorte = ancho_recorte / RATIO_OBJETIVO
 
-            ancho_actual, alto_actual = img_para_redimensionar.size
+            # Coordenadas
+            final_left = centro_x - (ancho_recorte / 2)
+            final_right = centro_x + (ancho_recorte / 2)
+            final_top = centro_y - (alto_recorte / 2)
+            final_bottom = centro_y + (alto_recorte / 2)
 
-            # 3. CALCULAR RATIO
-            if borrar_fondo or es_jean:
-                # CONTAIN: Que entre todo el recorte
-                ancho_objetivo = ANCHO_FINAL * OCUPACION_PRODUCTO
-                alto_objetivo = ALTO_FINAL * OCUPACION_PRODUCTO
-                ratio = min(ancho_objetivo / ancho_actual, alto_objetivo / alto_actual)
-            else:
-                # COVER: Que llene todo el lienzo (puede cortar un poco los bordes del recorte)
-                ratio = max(ANCHO_FINAL / ancho_actual, ALTO_FINAL / alto_actual)
+            # Clamping
+            if final_left < 0: final_left = 0
+            if final_top < 0: final_top = 0
+            if final_right > ancho_orig: final_right = ancho_orig
+            if final_bottom > alto_orig: final_bottom = alto_orig
 
-            # 4. REDIMENSIONAR
-            nuevo_ancho = int(ancho_actual * ratio)
-            nuevo_alto = int(alto_actual * ratio)
-            img_final = img_para_redimensionar.resize((nuevo_ancho, nuevo_alto), Image.Resampling.LANCZOS)
-
-            # 5. PEGAR CENTRADO EN LIENZO
-            if FONDO_BLANCO:
-                lienzo = Image.new("RGB", (ANCHO_FINAL, ALTO_FINAL), (255, 255, 255))
-            else:
-                lienzo = Image.new("RGBA", (ANCHO_FINAL, ALTO_FINAL), (0, 0, 0, 0))
-
-            pos_x = (ANCHO_FINAL - nuevo_ancho) // 2
-            pos_y = (ALTO_FINAL - nuevo_alto) // 2
-
-            if FONDO_BLANCO and img_final.mode == 'RGBA':
-                lienzo.paste(img_final, (pos_x, pos_y), img_final)
-            else:
-                lienzo.paste(img_final, (pos_x, pos_y))
-
-            # 6. GUARDAR
-            calidad = 95
-            paso = 5
-            while True:
-                lienzo.save(ruta_salida, 'webp', quality=calidad, optimize=True)
-                peso_actual = os.path.getsize(ruta_salida) / 1024
-                if peso_actual <= PESO_MAXIMO_KB or calidad <= 20:
-                    return peso_actual, calidad
-                calidad -= paso
+            # Guardar
+            img_crop = img.crop((final_left, final_top, final_right, final_bottom))
+            img_final = img_crop.resize((ANCHO_FINAL, ALTO_FINAL), Image.Resampling.LANCZOS)
+            img_final.save(ruta_out, 'webp', quality=95, optimize=True)
+            return os.path.getsize(ruta_out) / 1024
 
     except Exception as e:
-        print(f"\n❌ Error interno procesando imagen: {e}")
-        return None, None
+        print(f"❌ Error Foto: {e}")
+        return None
+
+def generar_ficha_tecnica_custom(lista_rutas_imagenes):
+    """Genera el JSON con la estructura EXACTA de tus inputs."""
+    if not model: return None
+    try:
+        imagenes_pil = [Image.open(ruta) for ruta in lista_rutas_imagenes]
+        
+        prompt = f"""
+        Actúa como el Content Manager de '{NOMBRE_MARCA}'.
+        Analiza estas fotos de un NUEVO MODELO de jeans (producto de stock, no vintage).
+        
+        Tu tarea es completar los campos del sistema de carga.
+        IMPORTANTE: No inventes medidas numéricas exactas (cm), pon "A medir" si no lo sabes.
+        
+        Genera un JSON con estas claves exactas:
+        {{
+            "nombre_producto": "Título SEO (ej: Jean [Corte] [Color] - Nueva Colección)",
+            "descripcion": "Descripción comercial atractiva sobre el calce, la tela y el estilo. Tono {TONO_COMUNICACION}.",
+            "detalles_y_medidas": "Texto resumen de los detalles visuales (botones, bolsillos, terminaciones).",
+            "categoria": "Jeans",
+            "material": "Identificar visualmente (ej: Denim Rígido, Denim con Elastano, etc.)",
+            "calce": "Identificar corte (Mom, Skinny, Wide Leg, Cargo, Recto, etc.)",
+            "elastizado": "Si/No/Poco (Estimar visualmente por el calce)",
+            "tiro": "Alto/Medio/Bajo (Identificar visualmente)",
+            "alto_cm": "0", 
+            "cintura_cm": "0",
+            "tiro_cm": "0",
+            "preguntas_frecuentes": [
+                {{"pregunta": "...", "respuesta": "..."}},
+                {{"pregunta": "...", "respuesta": "..."}}
+            ]
+        }}
+        """
+        contenido = [prompt] + imagenes_pil
+        response = model.generate_content(contenido)
+        return json.loads(response.text.replace("```json", "").replace("```", "").strip())
+
+    except Exception as e:
+        print(f"   ⚠️ Error Generando Ficha Técnica: {e}")
+        return None
+
+# ==========================================
+#      PRINCIPAL (MENÚ FINAL)
+# ==========================================
 
 def main():
-    limpiar_consola()
-    print("=========================================")
-    print("  OPTIMIZADOR: CENTRADO CORREGIDO        ")
-    print("=========================================\n")
-
-    tiene_ffmpeg = verificar_ffmpeg()
+    os.system('cls' if os.name == 'nt' else 'clear')
+    print(f"👖 DENIM ROSARIO - SISTEMA INTEGRAL V2 👖")
+    print("------------------------------------------")
     
-    print("¿QUÉ VAS A PROCESAR HOY?")
-    print("1. 📸 Solo FOTOS")
-    print("2. 🎬 Solo VIDEOS")
-    print("3. 🚀 TODO (Mezclado)")
-    opcion_tipo = input("\n> Elige (1/2/3): ").strip()
-
-    procesar_fotos = opcion_tipo in ['1', '3']
-    procesar_videos = opcion_tipo in ['2', '3']
-
-    borrar_global = False
-    es_jean_global = False
-    modo_manual_fotos = False
-
-    if procesar_fotos:
-        print("\n--- MODO FOTOS ---")
-        print("1. ✋ Manual")
-        print("2. 🚀 Automático")
-        modo_fotos = input("> Elige (1/2): ").strip()
-
-        if modo_fotos == '2':
-            print("\n   [AUTO] Configuración:")
-            rta = input("   1. ¿Quitar fondo (Fondo Blanco)? (s/n): ").strip().lower()
-            borrar_global = (rta == 's')
-            
-            print("   2. ¿Tipo de recorte?")
-            print("      [s] Producto Entero (Que entre todo)")
-            print("      [n] Foto Completa (Llenar pantalla)")
-            rta = input("      > Elegir (s/n): ").strip().lower()
-            es_jean_global = (rta == 's')
-        else:
-            modo_manual_fotos = True
-
     if not os.path.exists(CARPETA_ENTRADA):
         os.makedirs(CARPETA_ENTRADA)
-        print(f"\n⚠️ Crea la carpeta '{CARPETA_ENTRADA}' y pon los archivos.")
+        print(f"⚠️ Carpeta '{CARPETA_ENTRADA}' creada.")
         return
     if not os.path.exists(CARPETA_SALIDA): os.makedirs(CARPETA_SALIDA)
 
-    ext_img = ('.png', '.jpg', '.jpeg', '.webp', '.heic')
-    ext_vid = ('.mp4', '.mov', '.avi', '.mkv')
-    archivos = os.listdir(CARPETA_ENTRADA)
-    archivos_validos = [f for f in archivos if (procesar_fotos and f.lower().endswith(ext_img)) or (procesar_videos and f.lower().endswith(ext_vid))]
+    print("Selecciona una opción:")
+    print("1. 📸 Procesar FOTOS + Ficha de Producto")
+    print("2. 🎬 Comprimir VIDEOS")
+    
+    opcion = input("\n> Tu elección (1 o 2): ").strip()
 
-    if not archivos_validos:
-        print(f"\n⚠️ No hay archivos válidos en '{CARPETA_ENTRADA}'.")
-        return
+    # --- OPCIÓN 1: FOTOS + INPUTS ---
+    if opcion == '1':
+        print("\n--- MODO FOTOS ---")
+        usar_ia = (input("¿Generar inputs para la web con IA? (s/n): ").strip().lower() == 's')
+        
+        ext_img = ('.jpg', '.jpeg', '.png', '.webp', '.heic')
+        archivos_img = [f for f in os.listdir(CARPETA_ENTRADA) if f.lower().endswith(ext_img)]
+        
+        if not archivos_img:
+            print("⚠️ No hay fotos en 'entrada'.")
+            return
 
-    print(f"\n🚀 Procesando {len(archivos_validos)} archivos...\n")
+        print(f"\n🚀 Optimizando {len(archivos_img)} fotos...")
+        imgs_procesadas_ok = []
 
-    for i, nombre in enumerate(archivos_validos, 1):
-        print(f"[{i}/{len(archivos_validos)}] {nombre}")
-        ruta_in = os.path.join(CARPETA_ENTRADA, nombre)
-        nombre_base = os.path.splitext(nombre)[0]
-        ruta_out_base = os.path.join(CARPETA_SALIDA, nombre_base)
-
-        if nombre.lower().endswith(ext_vid) and procesar_videos and tiene_ffmpeg:
-            print("   🎬 Procesando VIDEO...")
-            peso, vid, post = procesar_video(ruta_in, ruta_out_base)
-            if peso: print(f"   ✅ Video listo: {peso:.2f}MB")
-        elif procesar_fotos and nombre.lower().endswith(ext_img):
-            borrar = borrar_global
-            es_jean = es_jean_global
-            if modo_manual_fotos:
-                borrar = (input("   ¿Quitar fondo? (s/n): ").lower() == 's')
-                es_jean = (input("   ¿Producto Entero? (s/n): ").lower() == 's')
-
-            ruta_out_img = ruta_out_base + ".webp"
-            peso, cal = procesar_imagen(ruta_in, ruta_out_img, borrar, es_jean)
-            if peso:
-                print("   ✅ Foto terminada.")
+        for img in archivos_img:
+            ruta_in = os.path.join(CARPETA_ENTRADA, img)
+            nombre_out = os.path.splitext(img)[0]
+            ruta_out = os.path.join(CARPETA_SALIDA, nombre_out + ".webp")
+            
+            print(f"   > {img}...", end="")
+            kb = smart_zoom_crop(ruta_in, ruta_out)
+            if kb:
+                print(f" ✅ OK")
+                imgs_procesadas_ok.append(ruta_out)
             else:
-                print("   ❌ Error en foto")
-        print("-" * 30)
+                print(" ❌ Error")
+        
+        if usar_ia and imgs_procesadas_ok:
+            print("\n--- 🧠 COMPLETANDO INPUTS (IA) ---")
+            print("   Analizando producto...")
+            datos = generar_ficha_tecnica_custom(imgs_procesadas_ok)
+            
+            if datos:
+                ruta_json = os.path.join(CARPETA_SALIDA, "producto_inputs.json")
+                with open(ruta_json, 'w', encoding='utf-8') as f:
+                    json.dump(datos, f, ensure_ascii=False, indent=4)
+                print("   ✅ ¡DATOS GENERADOS! (producto_inputs.json)")
+                print(f"      Producto: {datos.get('nombre_producto')}")
+                print(f"      Calce detectado: {datos.get('calce')}")
+            else:
+                print("   ❌ Falló la IA.")
 
-    print("\n✨ ¡Proceso finalizado!")
+    # --- OPCIÓN 2: VIDEOS ---
+    elif opcion == '2':
+        print("\n--- MODO VIDEO ---")
+        if not verificar_ffmpeg():
+            print("❌ Error: Falta FFmpeg.")
+            return
+
+        ext_vid = ('.mp4', '.mov', '.avi', '.mkv')
+        archivos_vid = [f for f in os.listdir(CARPETA_ENTRADA) if f.lower().endswith(ext_vid)]
+        
+        if not archivos_vid:
+            print("⚠️ No hay videos en 'entrada'.")
+            return
+
+        print(f"\n🚀 Comprimiendo {len(archivos_vid)} videos...")
+        for vid in archivos_vid:
+            ruta_in = os.path.join(CARPETA_ENTRADA, vid)
+            ruta_out_base = os.path.join(CARPETA_SALIDA, os.path.splitext(vid)[0])
+            print(f"   > {vid}...", end="")
+            mb = procesar_video(ruta_in, ruta_out_base)
+            if mb: print(f" ✅ Listo ({mb:.1f}MB)")
+            else: print(" ❌ Error")
+
+    else:
+        print("\n⚠️ Opción no válida.")
+
+    print("\n✨ ¡Listo! Revisá la carpeta 'salida'.")
     input("Enter para salir...")
 
 if __name__ == "__main__":
